@@ -11,8 +11,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Descomprimir el proyecto
-        run: unzip -q sender.zip -d proyecto
+      - name: Descomprimir los proyectos
+        run: |
+          unzip -q sender.zip -d proyecto
+          unzip -q receiver.zip -d proyecto
 
       - uses: actions/setup-java@v4
         with:
@@ -24,14 +26,26 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmake;3.22.1"
 
-      - name: Compilar APK
+      - name: Compilar emisor
         working-directory: proyecto/sender
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
-      - name: Guardar el APK
+      - name: Compilar receptor
+        working-directory: proyecto/receiver
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Guardar el APK del emisor
         uses: actions/upload-artifact@v4
         with:
           name: ultracast-sender-apk
           path: proyecto/sender/app/build/outputs/apk/debug/*.apk
+
+      - name: Guardar el APK del receptor
+        uses: actions/upload-artifact@v4
+        with:
+          name: ultracast-receiver-apk
+          path: proyecto/receiver/app/build/outputs/apk/debug/*.apk
