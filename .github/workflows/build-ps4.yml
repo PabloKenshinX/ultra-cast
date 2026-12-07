@@ -30,7 +30,7 @@ jobs:
       - name: Instalar OpenOrbis y FFmpeg (PacBrew)
         run: |
           sudo apt-get update
-          sudo apt-get install -y pacman-package-manager cmake clang lld wget curl unzip
+          sudo apt-get install -y pacman-package-manager cmake clang lld wget curl unzip python3-pil
           wget -q http://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2_amd64.deb
           sudo dpkg -i libssl1.1_1.1.1f-1ubuntu2_amd64.deb || true
           sudo tee -a /etc/pacman.conf > /dev/null << 'EOF'
@@ -47,15 +47,35 @@ jobs:
         run: |
           mkdir -p sce_sys sce_module build
           find /opt/pacbrew/ps4/openorbis -name "*.prx" -exec cp {} sce_module/ \; || true
-          python3 -c '
-          import zlib, struct
-          w, h = 228, 128
-          raw = b"".join(b"\x00" + b"\x10\x18\x28" * w for _ in range(h))
-          def chunk(t, d):
-              return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
-          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
-          open("sce_sys/icon0.png", "wb").write(png)
-          '
+          ls -la sce_module/
+
+          python3 - << 'PYEOF'
+          from PIL import Image, ImageDraw, ImageFont
+
+          def make_art(w, h, out_path, is_pic=False):
+              img = Image.new("RGB", (w, h), (12, 18, 34))
+              draw = ImageDraw.Draw(img)
+              for y in range(h):
+                  r = int(12 + (y / h) * 18)
+                  g = int(18 + (y / h) * 32)
+                  b = int(34 + (y / h) * 66)
+                  draw.line([(0, y), (w, y)], fill=(r, g, b))
+              cx, cy = w // 2, h // 2 - (30 if is_pic else 15)
+              rad = 110 if is_pic else 70
+              draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), outline=(0, 210, 255), width=8 if is_pic else 5)
+              draw.polygon([(cx - rad//3, cy - rad//2), (cx - rad//3, cy + rad//2), (cx + rad//2, cy)], fill=(0, 230, 255))
+              font_lg = ImageFont.load_default()
+              title = "ULTRACAST PS4"
+              sub = "1080p / 1440p 60FPS LOW-LATENCY RECEIVER" if is_pic else "RECEIVER"
+              draw.text((cx - len(title)*3, cy + rad + 20), title, fill=(255, 255, 255), font=font_lg)
+              draw.text((cx - len(sub)*3, cy + rad + 42), sub, fill=(140, 220, 255), font=font_lg)
+              img.save(out_path, "PNG")
+
+          make_art(512, 512, "sce_sys/icon0.png", is_pic=False)
+          make_art(1920, 1080, "sce_sys/pic0.png", is_pic=True)
+          make_art(1920, 1080, "sce_sys/pic1.png", is_pic=True)
+          PYEOF
+
           cat << 'EOF' > CMakeLists.txt
           cmake_minimum_required(VERSION 3.12)
           project(UltraCastPS4 CXX)
@@ -74,7 +94,7 @@ jobs:
           cd ..
 
           TOOLCHAIN=/opt/pacbrew/ps4/openorbis
-          $TOOLCHAIN/bin/linux/create-fself -in=build/eboot.elf --out=eboot.bin --eboot=eboot.bin --paid 0x3800000000000011
+          $TOOLCHAIN/bin/linux/create-fself -in=build/eboot.elf --out=eboot.bin --eboot=eboot.bin --paid 0x3800000000000011 --ptype fake
 
           PKGTOOL=$TOOLCHAIN/bin/linux/PkgTool.Core
           $PKGTOOL sfo_new sce_sys/param.sfo
@@ -89,10 +109,11 @@ jobs:
           $PKGTOOL sfo_setentry sce_sys/param.sfo TITLE_ID --type Utf8 --maxsize 12 --value "UCST00001"
           $PKGTOOL sfo_setentry sce_sys/param.sfo VERSION --type Utf8 --maxsize 8 --value "01.00"
 
-          FILES="eboot.bin sce_sys/param.sfo sce_sys/icon0.png"
+          FILES="eboot.bin sce_sys/param.sfo sce_sys/icon0.png sce_sys/pic0.png sce_sys/pic1.png"
           for prx in sce_module/*.prx; do
             [ -f "$prx" ] && FILES="$FILES $prx"
           done
+          echo "Empaquetando archivos: $FILES"
           $TOOLCHAIN/bin/linux/create-gp4 -out project.gp4 --content-id=IV0000-UCST00001_00-ULTRACASTPS40000 --files "$FILES"
           $PKGTOOL pkg_build project.gp4 .
           ls -lh *.pkg
