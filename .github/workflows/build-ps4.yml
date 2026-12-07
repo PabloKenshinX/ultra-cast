@@ -63,7 +63,11 @@ jobs:
           # PRX del toolchain de PacBrew (misma version que los stubs con los que se enlaza): tienen prioridad
           find /opt/pacbrew -name "libc.prx" -exec cp -f {} sce_module/ \; || true
           find /opt/pacbrew -name "libSceFios2.prx" -exec cp -f {} sce_module/ \; || true
-          ls -lh sce_module/
+          ls -l sce_module/
+          LIBC_SIZE=$(stat -c %s sce_module/libc.prx 2>/dev/null || echo 0)
+          if [ "$LIBC_SIZE" -lt 100000 ]; then
+            echo "AVISO: libc.prx pesa solo $LIBC_SIZE bytes; un libc.prx real pesa cientos de KB. Probablemente no es el correcto."
+          fi
           if [ ! -f sce_module/libc.prx ] || [ ! -f sce_module/libSceFios2.prx ]; then
             echo "ERROR: faltan libc.prx y/o libSceFios2.prx en sce_module (causa tipica de CE-30008-1)"
             exit 1
@@ -97,6 +101,11 @@ jobs:
           PYEOF
 
           TOOLCHAIN=/opt/pacbrew/ps4/openorbis
+          # libc++ pide <osreldate.h> (cabecera de FreeBSD) y el toolchain de PacBrew ya no la trae: se crea una minima
+          if ! find /opt/pacbrew -name osreldate.h | grep -q .; then
+            printf '#ifndef _OSRELDATE_H_\n#define _OSRELDATE_H_\n#define __FreeBSD_version 1202000\n#endif\n' | sudo tee $TOOLCHAIN/include/osreldate.h > /dev/null
+            echo "osreldate.h creado"
+          fi
           CXXFLAGS="--target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O3 -std=c++14 -nostdinc -nostdinc++ -isystem $TOOLCHAIN/include/c++/v1 -isystem $TOOLCHAIN/include -isystem $TOOLCHAIN/usr/include -Isrc"
           LDFLAGS="-m elf_x86_64 -pie --script $TOOLCHAIN/link.x --eh-frame-hdr -L$TOOLCHAIN/lib -L$TOOLCHAIN/usr/lib"
 
