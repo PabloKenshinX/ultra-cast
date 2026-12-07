@@ -30,7 +30,7 @@ jobs:
       - name: Instalar OpenOrbis y FFmpeg (PacBrew)
         run: |
           sudo apt-get update
-          sudo apt-get install -y pacman-package-manager cmake clang lld wget curl unzip python3-pil
+          sudo apt-get install -y pacman-package-manager cmake clang lld llvm wget curl unzip python3-pil
           wget -q http://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2_amd64.deb
           sudo dpkg -i libssl1.1_1.1.1f-1ubuntu2_amd64.deb || true
           sudo tee -a /etc/pacman.conf > /dev/null << 'EOF'
@@ -46,16 +46,18 @@ jobs:
         working-directory: ps4-receiver
         run: |
           mkdir -p sce_sys sce_module build
-          # Copiar librerias PRX obligatorias de OpenOrbis desde PacBrew o GitHub oficial
+          # Eliminar cualquier .so de portlibs para obligar al enlazador a usar las librerias estaticas (.a)
+          sudo find /opt/pacbrew/ps4/openorbis/usr/lib -name "*.so*" -delete || true
+
+          # Copiar libc.prx y libSceFios2.prx reales de OpenOrbis
           find /opt/pacbrew -name "*.prx" -exec cp {} sce_module/ \; || true
           if [ ! -f "sce_module/libc.prx" ] || [ ! -f "sce_module/libSceFios2.prx" ]; then
-            echo "Descargando sce_module oficiales de OpenOrbis..."
             wget -q https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.3/OpenOrbis-PS4-Toolchain-v0.5.3.tar.gz -O oo.tar.gz
             tar -xzf oo.tar.gz
             find . -name "libc.prx" -exec cp {} sce_module/ \;
             find . -name "libSceFios2.prx" -exec cp {} sce_module/ \;
           fi
-          ls -la sce_module/
+          ls -lh sce_module/
 
           python3 - << 'PYEOF'
           from PIL import Image, ImageDraw, ImageFont
@@ -91,7 +93,10 @@ jobs:
           set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3")
           include_directories(src)
           add_executable(eboot.elf src/main.cpp src/net_receiver.cpp src/fec.cpp)
-          target_link_libraries(eboot.elf -lc -lc++ -lkernel -lSceVideoOut -lSceAudioOut -lSceSysmodule -lSceUserService -lavcodec -lswscale -lswresample -lavutil -lz -lm)
+          target_link_libraries(eboot.elf
+            -Wl,-Bstatic -lavcodec -lswscale -lswresample -lavutil -lz -Wl,-Bdynamic
+            -lc -lc++ -lkernel -lSceVideoOut -lSceAudioOut -lSceSysmodule -lSceUserService -lm
+          )
           EOF
 
           export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
@@ -100,6 +105,9 @@ jobs:
           openorbis-cmake ..
           make -j$(nproc)
           cd ..
+
+          echo "=== Dependencias dinamicas de eboot.elf ==="
+          llvm-readelf -d build/eboot.elf || true
 
           TOOLCHAIN=/opt/pacbrew/ps4/openorbis
           $TOOLCHAIN/bin/linux/create-fself -in=build/eboot.elf --out=eboot.bin --eboot=eboot.bin --paid 0x3800000000000011 --ptype fake
