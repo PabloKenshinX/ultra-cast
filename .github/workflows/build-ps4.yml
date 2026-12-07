@@ -48,10 +48,18 @@ jobs:
           mkdir -p sce_sys sce_module build
           sudo find /opt/pacbrew -name "*.so*" -delete || true
 
-          wget -q https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.3/OpenOrbis-PS4-Toolchain-v0.5.3.tar.gz -O oo.tar.gz
-          tar -xzf oo.tar.gz
+          # Descarga del toolchain (solo para sacar los .prx). Si la release da error (wget exit 8), se clona el repo
+          mkdir -p oo_src
+          if wget -q "https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.3/OpenOrbis-PS4-Toolchain-v0.5.3.tar.gz" -O oo.tar.gz && tar -xzf oo.tar.gz -C oo_src; then
+            echo "Toolchain descargado desde la release"
+          else
+            echo "Release no disponible, clonando el repositorio"
+            rm -rf oo_src
+            git clone --depth 1 --branch v0.5.3 https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git oo_src \
+              || git clone --depth 1 https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git oo_src
+          fi
           # PRX del tar de OpenOrbis
-          find . -path "*/sce_module/*" -type f ! -path "./sce_module/*" -exec cp {} sce_module/ \;
+          find oo_src -path "*/sce_module/*" -type f -exec cp {} sce_module/ \;
           # PRX del toolchain de PacBrew (misma version que los stubs con los que se enlaza): tienen prioridad
           find /opt/pacbrew -name "libc.prx" -exec cp -f {} sce_module/ \; || true
           find /opt/pacbrew -name "libSceFios2.prx" -exec cp -f {} sce_module/ \; || true
