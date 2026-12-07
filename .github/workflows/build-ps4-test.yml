@@ -30,12 +30,72 @@ jobs:
           mkdir -p ps4-test/src
           cat > ps4-test/src/main.cpp << 'CEOF'
           #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <pthread.h>
+          #include <unistd.h>
+          #include <sys/socket.h>
+          #include <netinet/in.h>
+          #include <vector>
           #include <orbis/libkernel.h>
+
+          // Escribe una marca en /data/uc_step.txt usando solo libkernel (sin libc)
+          static void mark(const char* msg) {
+              int fd = sceKernelOpen("/data/uc_step.txt", 0x0001 | 0x0200 | 0x0008, 0777);
+              if (fd >= 0) {
+                  sceKernelWrite(fd, msg, strlen(msg));
+                  sceKernelClose(fd);
+              }
+              sceKernelDebugOutText(0, msg);
+          }
+
+          static void* worker(void*) {
+              mark("5 hilo ejecutandose\n");
+              return nullptr;
+          }
+
           int main() {
-              sceKernelDebugOutText(0, "UltraCast TEST eboot iniciado\n");
-              FILE* f = fopen("/data/ultracast_test.txt", "w");
-              if (f) { fprintf(f, "hola desde el eboot de prueba\n"); fclose(f); }
-              for (;;) { sceKernelUsleep(1000000); }
+              int t0 = sceKernelOpen("/data/uc_step.txt", 0x0001 | 0x0200 | 0x0400, 0777);
+              if (t0 >= 0) sceKernelClose(t0);
+              mark("1 main alcanzado (solo libkernel)\n");
+
+              mark("2 antes de fopen\n");
+              FILE* f = fopen("/data/uc_stdio.txt", "w");
+              mark(f ? "2a fopen ok\n" : "2a fopen FALLO\n");
+              char buf[64];
+              snprintf(buf, sizeof(buf), "num=%d str=%s", 42, "x");
+              mark("2b snprintf ok\n");
+              if (f) {
+                  fputs("linea\n", f);
+                  mark("2c fputs ok\n");
+                  fprintf(f, "ok %d\n", 1);
+                  mark("2d fprintf ok\n");
+                  fflush(f);
+                  mark("2e fflush ok\n");
+                  fclose(f);
+                  mark("2f fclose ok\n");
+              }
+              mark("2 stdio completo\n");
+
+              void* p = malloc(1 << 20);
+              if (p) { memset(p, 0xAB, 1 << 20); free(p); }
+              mark("3 malloc ok\n");
+
+              std::vector<int> v(1000, 7);
+              volatile int x = v[999];
+              (void)x;
+              mark("4 libc++ vector ok\n");
+
+              pthread_t t;
+              if (pthread_create(&t, nullptr, worker, nullptr) == 0) pthread_join(t, nullptr);
+              mark("6 pthread join ok\n");
+
+              int s = socket(AF_INET, SOCK_DGRAM, 0);
+              mark(s >= 0 ? "7 socket ok\n" : "7 socket FALLO\n");
+              if (s >= 0) close(s);
+
+              mark("8 fin de pruebas, esperando\n");
+              for (;;) sceKernelUsleep(1000000);
               return 0;
           }
           CEOF
