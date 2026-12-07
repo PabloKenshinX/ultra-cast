@@ -30,7 +30,7 @@ jobs:
       - name: Instalar OpenOrbis y FFmpeg (PacBrew)
         run: |
           sudo apt-get update
-          sudo apt-get install -y pacman-package-manager cmake clang lld llvm wget curl unzip python3-pil
+          sudo apt-get install -y pacman-package-manager clang lld llvm wget curl unzip python3-pil
           wget -q http://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2_amd64.deb
           sudo dpkg -i libssl1.1_1.1.1f-1ubuntu2_amd64.deb || true
           sudo tee -a /etc/pacman.conf > /dev/null << 'EOF'
@@ -46,18 +46,20 @@ jobs:
         working-directory: ps4-receiver
         run: |
           mkdir -p sce_sys sce_module build
-          # Eliminar cualquier .so de portlibs para obligar a ld.lld a usar las librerias estaticas (.a)
-          sudo find /opt/pacbrew/ps4/openorbis/usr/lib -name "*.so*" -delete || true
+          sudo find /opt/pacbrew -name "*.so*" -delete || true
 
-          # Copiar libc.prx y libSceFios2.prx reales de OpenOrbis
-          find /opt/pacbrew -name "*.prx" -exec cp {} sce_module/ \; || true
-          if [ ! -f "sce_module/libc.prx" ] || [ ! -f "sce_module/libSceFios2.prx" ]; then
-            wget -q https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.3/OpenOrbis-PS4-Toolchain-v0.5.3.tar.gz -O oo.tar.gz
-            tar -xzf oo.tar.gz
-            find . -name "libc.prx" -exec cp {} sce_module/ \;
-            find . -name "libSceFios2.prx" -exec cp {} sce_module/ \;
-          fi
+          wget -q https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.3/OpenOrbis-PS4-Toolchain-v0.5.3.tar.gz -O oo.tar.gz
+          tar -xzf oo.tar.gz
+          # PRX del tar de OpenOrbis
+          find . -path "*/sce_module/*" -type f ! -path "./sce_module/*" -exec cp {} sce_module/ \;
+          # PRX del toolchain de PacBrew (misma version que los stubs con los que se enlaza): tienen prioridad
+          find /opt/pacbrew -name "libc.prx" -exec cp -f {} sce_module/ \; || true
+          find /opt/pacbrew -name "libSceFios2.prx" -exec cp -f {} sce_module/ \; || true
           ls -lh sce_module/
+          if [ ! -f sce_module/libc.prx ] || [ ! -f sce_module/libSceFios2.prx ]; then
+            echo "ERROR: faltan libc.prx y/o libSceFios2.prx en sce_module (causa tipica de CE-30008-1)"
+            exit 1
+          fi
 
           python3 - << 'PYEOF'
           from PIL import Image, ImageDraw, ImageFont
@@ -86,31 +88,32 @@ jobs:
           make_art(1920, 1080, "sce_sys/pic1.png", is_pic=True)
           PYEOF
 
-          cat << 'EOF' > CMakeLists.txt
-          cmake_minimum_required(VERSION 3.12)
-          project(UltraCastPS4 CXX)
-          set(CMAKE_CXX_STANDARD 14)
-          set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3")
-          include_directories(src)
-          add_executable(eboot.elf src/main.cpp src/net_receiver.cpp src/fec.cpp)
-          target_link_libraries(eboot.elf
-            -lavcodec -lswscale -lswresample -lavutil -lz
-            -lc -lc++ -lkernel -lSceVideoOut -lSceAudioOut -lSceSysmodule -lSceUserService -lm
-          )
-          EOF
+          TOOLCHAIN=/opt/pacbrew/ps4/openorbis
+          CXXFLAGS="--target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O3 -std=c++14 -nostdinc -nostdinc++ -isystem $TOOLCHAIN/include/c++/v1 -isystem $TOOLCHAIN/include -isystem $TOOLCHAIN/usr/include -Isrc"
+          LDFLAGS="-m elf_x86_64 -pie --script $TOOLCHAIN/link.x --eh-frame-hdr -L$TOOLCHAIN/lib -L$TOOLCHAIN/usr/lib"
+
+          clang++ $CXXFLAGS -c src/main.cpp -o build/main.o
+          clang++ $CXXFLAGS -c src/net_receiver.cpp -o build/net_receiver.o
+          clang++ $CXXFLAGS -c src/fec.cpp -o build/fec.o
+
+          ld.lld $LDFLAGS $TOOLCHAIN/lib/crt1.o build/main.o build/net_receiver.o build/fec.o             -lavcodec -lswscale -lswresample -lavutil -lz             -lc -lc++ -lkernel -lSceVideoOut -lSceAudioOut -lSceSysmodule -lSceUserService             -o build/eboot.elf
+
+          echo "=== Verificando librerias requeridas (NEEDED) en eboot.elf ==="
+          llvm-readelf -d build/eboot.elf | grep NEEDED || true
+          if llvm-readelf -d build/eboot.elf | grep NEEDED | grep -Ei "libav|libsw|libz|libstdc|libm\.|libpthread"; then
+            echo "ERROR: el ELF depende de librerias que la PS4 no tiene (enlazado dinamico). Esto causa CE-30008-1"
+            exit 1
+          fi
 
           export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
-          source /opt/pacbrew/ps4/openorbis/ps4vars.sh
-          cd build
-          openorbis-cmake ..
-          make -j$(nproc)
-          cd ..
-
-          echo "=== Dependencias dinamicas de eboot.elf ==="
-          llvm-readelf -d build/eboot.elf || true
-
-          TOOLCHAIN=/opt/pacbrew/ps4/openorbis
-          $TOOLCHAIN/bin/linux/create-fself -in=build/eboot.elf --out=eboot.bin --eboot=eboot.bin --paid 0x3800000000000011 --ptype fake
+          $TOOLCHAIN/bin/linux/create-fself -in=build/eboot.elf --out=build/eboot.oelf --eboot=eboot.bin --paid 0x3800000000000011 --ptype fake
+          ls -lh eboot.bin
+          echo "Cabecera de eboot.bin (un SELF valido empieza por 4f 15 3d 1d):"
+          head -c 4 eboot.bin | od -An -tx1
+          if [ "$(head -c 4 eboot.bin | od -An -tx1 | tr -d ' ')" != "4f153d1d" ]; then
+            echo "ERROR: eboot.bin no es un SELF valido"
+            exit 1
+          fi
 
           PKGTOOL=$TOOLCHAIN/bin/linux/PkgTool.Core
           $PKGTOOL sfo_new sce_sys/param.sfo
@@ -129,7 +132,6 @@ jobs:
           for prx in sce_module/*.prx; do
             [ -f "$prx" ] && FILES="$FILES $prx"
           done
-          echo "Empaquetando archivos: $FILES"
           $TOOLCHAIN/bin/linux/create-gp4 -out project.gp4 --content-id=IV0000-UCST00001_00-ULTRACASTPS40000 --files "$FILES"
           $PKGTOOL pkg_build project.gp4 .
           ls -lh *.pkg
@@ -138,4 +140,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: UltraCastPS4-pkg
-          path: ps4-receiver/*.pkg
+          path: |
+            ps4-receiver/*.pkg
+            ps4-receiver/eboot.bin
+            ps4-receiver/project.gp4
