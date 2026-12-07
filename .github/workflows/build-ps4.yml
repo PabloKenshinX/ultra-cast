@@ -50,7 +50,7 @@ jobs:
           # NO borrar el resto de .so: libkernel.so, libSceVideoOut.so, etc. son los stubs del SDK.
           sudo find /opt/pacbrew \( -name "libav*.so*" -o -name "libsw*.so*" -o -name "libpostproc*.so*" -o -name "libz.so*" \) -delete || true
           echo "=== Stubs del SDK disponibles ==="
-          ls /opt/pacbrew/ps4/openorbis/lib | grep -E "kernel|SceVideoOut|SceAudioOut|SceSysmodule|SceUserService" || true
+          ls /opt/pacbrew/ps4/openorbis/lib | grep -E "kernel|SceVideoOut|SceAudioOut|SceSysmodule|SceUserService|LibcInternal" || true
 
           # Descarga del toolchain (solo para sacar los .prx). Si la release da error (wget exit 8), se clona el repo
           mkdir -p oo_src
@@ -126,14 +126,17 @@ jobs:
           #endif
           HEOF
           CXXFLAGS="--target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O3 -std=c++14 -nostdinc -nostdinc++ -isystem $TOOLCHAIN/include/c++/v1 -isystem $TOOLCHAIN/include -isystem $TOOLCHAIN/usr/include -Isrc -include src/uc_compat.h"
-          LDFLAGS="-m elf_x86_64 -pie --script $TOOLCHAIN/link.x --eh-frame-hdr -L$TOOLCHAIN/lib -L$TOOLCHAIN/usr/lib"
+          LDFLAGS="-m elf_x86_64 -pie --no-dynamic-linker --script $TOOLCHAIN/link.x --eh-frame-hdr -L$TOOLCHAIN/lib -L$TOOLCHAIN/usr/lib"
 
           clang++ $CXXFLAGS -c src/main.cpp -o build/main.o
           clang++ $CXXFLAGS -c src/net_receiver.cpp -o build/net_receiver.o
           clang++ $CXXFLAGS -c src/fec.cpp -o build/fec.o
 
-          ld.lld $LDFLAGS $TOOLCHAIN/lib/crt1.o build/main.o build/net_receiver.o build/fec.o             -lavcodec -lswscale -lswresample -lavutil -lz             -lc -lc++ -lkernel -lSceVideoOut -lSceAudioOut -lSceSysmodule -lSceUserService             -o build/eboot.elf
+          ld.lld $LDFLAGS $TOOLCHAIN/lib/crt1.o build/main.o build/net_receiver.o build/fec.o             -lavcodec -lswscale -lswresample -lavutil -lz             -lc -lc++ -lkernel -lSceLibcInternal -lSceVideoOut -lSceAudioOut -lSceSysmodule -lSceUserService             -o build/eboot.elf
 
+          echo "=== Cabeceras de programa de eboot.elf (PT_INTERP debe ser 0: create-fself anade el suyo) ==="
+          llvm-readelf -l build/eboot.elf | grep -E "INTERP|LOAD|TLS|DYNAMIC" || true
+          echo "PT_INTERP en eboot.elf: $(llvm-readelf -l build/eboot.elf | grep -c INTERP || true)"
           echo "=== Verificando librerias requeridas (NEEDED) en eboot.elf ==="
           llvm-readelf -d build/eboot.elf | grep NEEDED || true
           if llvm-readelf -d build/eboot.elf | grep NEEDED | grep -Ei "libav|libsw|libz|libstdc|libm\.|libpthread"; then
