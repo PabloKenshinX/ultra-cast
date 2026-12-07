@@ -46,7 +46,7 @@ jobs:
         working-directory: ps4-receiver
         run: |
           mkdir -p sce_sys sce_module build
-          # Eliminar cualquier .so de portlibs para obligar al enlazador a usar las librerias estaticas (.a)
+          # Eliminar cualquier .so de portlibs para obligar a ld.lld a usar las librerias estaticas (.a)
           sudo find /opt/pacbrew/ps4/openorbis/usr/lib -name "*.so*" -delete || true
 
           # Copiar libc.prx y libSceFios2.prx reales de OpenOrbis
@@ -94,7 +94,7 @@ jobs:
           include_directories(src)
           add_executable(eboot.elf src/main.cpp src/net_receiver.cpp src/fec.cpp)
           target_link_libraries(eboot.elf
-            -Wl,-Bstatic -lavcodec -lswscale -lswresample -lavutil -lz -Wl,-Bdynamic
+            -lavcodec -lswscale -lswresample -lavutil -lz
             -lc -lc++ -lkernel -lSceVideoOut -lSceAudioOut -lSceSysmodule -lSceUserService -lm
           )
           EOF
