@@ -102,9 +102,10 @@ jobs:
             printf '#ifndef _OSRELDATE_H_\n#define _OSRELDATE_H_\n#define __FreeBSD_version 1202000\n#endif\n' | sudo tee $TOOLCHAIN/include/osreldate.h > /dev/null
             echo "osreldate.h creado"
           fi
-          # Compatibilidad: time.h de este toolchain no declara clock_gettime ni CLOCK_MONOTONIC (en FreeBSD vale 4)
+          # Compatibilidad: las cabeceras de este toolchain no declaran clock_gettime, CLOCK_MONOTONIC (vale 4), nanosleep ni posix_memalign (los pide libc++)
           cat > src/uc_compat.h << 'HEOF'
           #pragma once
+          #include <stddef.h>
           #include <time.h>
           #include <sys/time.h>
           #ifndef CLOCK_MONOTONIC
@@ -114,6 +115,8 @@ jobs:
           extern "C" {
           #endif
           int clock_gettime(int clock_id, struct timespec* tp);
+          int nanosleep(const struct timespec* req, struct timespec* rem);
+          int posix_memalign(void** memptr, size_t alignment, size_t size);
           #ifdef __cplusplus
           }
           #endif
