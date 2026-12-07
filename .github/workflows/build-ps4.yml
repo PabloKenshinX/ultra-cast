@@ -102,8 +102,22 @@ jobs:
             printf '#ifndef _OSRELDATE_H_\n#define _OSRELDATE_H_\n#define __FreeBSD_version 1202000\n#endif\n' | sudo tee $TOOLCHAIN/include/osreldate.h > /dev/null
             echo "osreldate.h creado"
           fi
-          # Compatibilidad: este toolchain no define CLOCK_MONOTONIC en time.h (en FreeBSD vale 4)
-          printf '#include <time.h>\n#ifndef CLOCK_MONOTONIC\n#define CLOCK_MONOTONIC 4\n#endif\n' > src/uc_compat.h
+          # Compatibilidad: time.h de este toolchain no declara clock_gettime ni CLOCK_MONOTONIC (en FreeBSD vale 4)
+          cat > src/uc_compat.h << 'HEOF'
+          #pragma once
+          #include <time.h>
+          #include <sys/time.h>
+          #ifndef CLOCK_MONOTONIC
+          #define CLOCK_MONOTONIC 4
+          #endif
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          int clock_gettime(int clock_id, struct timespec* tp);
+          #ifdef __cplusplus
+          }
+          #endif
+          HEOF
           CXXFLAGS="--target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O3 -std=c++14 -nostdinc -nostdinc++ -isystem $TOOLCHAIN/include/c++/v1 -isystem $TOOLCHAIN/include -isystem $TOOLCHAIN/usr/include -Isrc -include src/uc_compat.h"
           LDFLAGS="-m elf_x86_64 -pie --script $TOOLCHAIN/link.x --eh-frame-hdr -L$TOOLCHAIN/lib -L$TOOLCHAIN/usr/lib"
 
