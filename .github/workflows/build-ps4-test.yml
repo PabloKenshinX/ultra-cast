@@ -1,0 +1,187 @@
+name: Build UltraCast PS4 TEST PKG
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ps4-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar OpenOrbis y FFmpeg (PacBrew)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pacman-package-manager clang lld llvm wget curl unzip python3-pil
+          wget -q http://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2_amd64.deb
+          sudo dpkg -i libssl1.1_1.1.1f-1ubuntu2_amd64.deb || true
+          sudo tee -a /etc/pacman.conf > /dev/null << 'EOF'
+          [pacbrew]
+          SigLevel = Optional TrustAll
+          Server = https://pacman.mydedibox.fr/pacbrew/packages/
+          EOF
+          sudo pacman --noconfirm -Sy
+          sudo pacman --noconfirm -S ps4-openorbis ps4-openorbis-portlibs
+          echo "#include <endian.h>" | sudo tee /opt/pacbrew/ps4/openorbis/include/sys/endian.h
+
+      - name: Crear eboot de prueba
+        run: |
+          mkdir -p ps4-test/src
+          cat > ps4-test/src/main.cpp << 'CEOF'
+          #include <stdio.h>
+          #include <orbis/libkernel.h>
+          int main() {
+              sceKernelDebugOutText(0, "UltraCast TEST eboot iniciado\n");
+              FILE* f = fopen("/data/ultracast_test.txt", "w");
+              if (f) { fprintf(f, "hola desde el eboot de prueba\n"); fclose(f); }
+              for (;;) { sceKernelUsleep(1000000); }
+              return 0;
+          }
+          CEOF
+
+      - name: Compilar PKG de prueba (eboot minimo, misma receta)
+        working-directory: ps4-test
+        run: |
+          mkdir -p sce_sys sce_module build
+          # Solo se borran las versiones dinamicas de FFmpeg/zlib para forzar el enlazado estatico.
+          # NO borrar el resto de .so: libkernel.so, libSceVideoOut.so, etc. son los stubs del SDK.
+          sudo find /opt/pacbrew \( -name "libav*.so*" -o -name "libsw*.so*" -o -name "libpostproc*.so*" -o -name "libz.so*" \) -delete || true
+          echo "=== Stubs del SDK disponibles ==="
+          ls /opt/pacbrew/ps4/openorbis/lib | grep -E "kernel|SceVideoOut|SceAudioOut|SceSysmodule|SceUserService|LibcInternal" || true
+
+          # Descarga del toolchain (solo para sacar los .prx). Si la release da error (wget exit 8), se clona el repo
+          mkdir -p oo_src
+          if wget -q "https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.3/OpenOrbis-PS4-Toolchain-v0.5.3.tar.gz" -O oo.tar.gz && tar -xzf oo.tar.gz -C oo_src; then
+            echo "Toolchain descargado desde la release"
+          else
+            echo "Release no disponible, clonando el repositorio"
+            rm -rf oo_src
+            git clone --depth 1 --branch v0.5.3 https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git oo_src \
+              || git clone --depth 1 https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git oo_src
+          fi
+          # PRX del tar de OpenOrbis
+          find oo_src -path "*/sce_module/*" -type f -exec cp {} sce_module/ \;
+          # PRX del toolchain de PacBrew (misma version que los stubs con los que se enlaza): tienen prioridad
+          find /opt/pacbrew -name "libc.prx" -exec cp -f {} sce_module/ \; || true
+          find /opt/pacbrew -name "libSceFios2.prx" -exec cp -f {} sce_module/ \; || true
+          ls -l sce_module/
+          # sce_sys/about/right.sprx: lo llevan las muestras de OpenOrbis y el pkg que si arranca (PCPS4)
+          mkdir -p sce_sys/about
+          RS=$(find oo_src -name right.sprx | head -n1)
+          if [ -n "$RS" ]; then cp "$RS" sce_sys/about/right.sprx && echo "right.sprx copiado desde $RS"; else echo "AVISO: no se encontro right.sprx"; fi
+          if [ ! -f sce_module/libc.prx ] || [ ! -f sce_module/libSceFios2.prx ]; then
+            echo "ERROR: faltan libc.prx y/o libSceFios2.prx en sce_module (causa tipica de CE-30008-1)"
+            exit 1
+          fi
+
+          python3 - << 'PYEOF'
+          from PIL import Image, ImageDraw, ImageFont
+
+          def make_art(w, h, out_path, is_pic=False):
+              img = Image.new("RGB", (w, h), (12, 18, 34))
+              draw = ImageDraw.Draw(img)
+              for y in range(h):
+                  r = int(12 + (y / h) * 18)
+                  g = int(18 + (y / h) * 32)
+                  b = int(34 + (y / h) * 66)
+                  draw.line([(0, y), (w, y)], fill=(r, g, b))
+              cx, cy = w // 2, h // 2 - (30 if is_pic else 15)
+              rad = 110 if is_pic else 70
+              draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), outline=(0, 210, 255), width=8 if is_pic else 5)
+              draw.polygon([(cx - rad//3, cy - rad//2), (cx - rad//3, cy + rad//2), (cx + rad//2, cy)], fill=(0, 230, 255))
+              font_lg = ImageFont.load_default()
+              title = "ULTRACAST PS4"
+              sub = "1080p / 1440p 60FPS LOW-LATENCY RECEIVER" if is_pic else "RECEIVER"
+              draw.text((cx - len(title)*3, cy + rad + 20), title, fill=(255, 255, 255), font=font_lg)
+              draw.text((cx - len(sub)*3, cy + rad + 42), sub, fill=(140, 220, 255), font=font_lg)
+              img.save(out_path, "PNG")
+
+          make_art(512, 512, "sce_sys/icon0.png", is_pic=False)
+          make_art(1920, 1080, "sce_sys/pic0.png", is_pic=True)
+          make_art(1920, 1080, "sce_sys/pic1.png", is_pic=True)
+          PYEOF
+
+          TOOLCHAIN=/opt/pacbrew/ps4/openorbis
+          # libc++ pide <osreldate.h> (cabecera de FreeBSD) y el toolchain de PacBrew ya no la trae: se crea una minima
+          if ! find /opt/pacbrew -name osreldate.h | grep -q .; then
+            printf '#ifndef _OSRELDATE_H_\n#define _OSRELDATE_H_\n#define __FreeBSD_version 1202000\n#endif\n' | sudo tee $TOOLCHAIN/include/osreldate.h > /dev/null
+            echo "osreldate.h creado"
+          fi
+          # Compatibilidad: las cabeceras de este toolchain no declaran clock_gettime, CLOCK_MONOTONIC (vale 4), nanosleep ni posix_memalign (los pide libc++)
+          cat > src/uc_compat.h << 'HEOF'
+          #pragma once
+          #include <stddef.h>
+          #include <time.h>
+          #include <sys/time.h>
+          #ifndef CLOCK_MONOTONIC
+          #define CLOCK_MONOTONIC 4
+          #endif
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          int clock_gettime(int clock_id, struct timespec* tp);
+          int nanosleep(const struct timespec* req, struct timespec* rem);
+          int posix_memalign(void** memptr, size_t alignment, size_t size);
+          #ifdef __cplusplus
+          }
+          #endif
+          HEOF
+          CXXFLAGS="--target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O3 -std=c++14 -nostdinc -nostdinc++ -isystem $TOOLCHAIN/include/c++/v1 -isystem $TOOLCHAIN/include -isystem $TOOLCHAIN/usr/include -Isrc -include src/uc_compat.h"
+          LDFLAGS="-m elf_x86_64 -pie --no-dynamic-linker --script $TOOLCHAIN/link.x --eh-frame-hdr -L$TOOLCHAIN/lib -L$TOOLCHAIN/usr/lib"
+
+          clang++ $CXXFLAGS -c src/main.cpp -o build/main.o
+
+          ld.lld $LDFLAGS $TOOLCHAIN/lib/crt1.o build/main.o -lc -lc++ -lkernel -lSceLibcInternal -o build/eboot.elf
+
+          echo "=== Cabeceras de programa de eboot.elf (PT_INTERP debe ser 0: create-fself anade el suyo) ==="
+          llvm-readelf -l build/eboot.elf | grep -E "INTERP|LOAD|TLS|DYNAMIC" || true
+          echo "PT_INTERP en eboot.elf: $(llvm-readelf -l build/eboot.elf | grep -c INTERP || true)"
+          echo "=== Verificando librerias requeridas (NEEDED) en eboot.elf ==="
+          llvm-readelf -d build/eboot.elf | grep NEEDED || true
+          if llvm-readelf -d build/eboot.elf | grep NEEDED | grep -Ei "libav|libsw|libz|libstdc|libm\.|libpthread"; then
+            echo "ERROR: el ELF depende de librerias que la PS4 no tiene (enlazado dinamico). Esto causa CE-30008-1"
+            exit 1
+          fi
+
+          export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
+          export OO_PS4_TOOLCHAIN=$TOOLCHAIN
+          $TOOLCHAIN/bin/linux/create-fself -in=build/eboot.elf --out=build/eboot.oelf --eboot=eboot.bin --paid 0x3800000000000011 --ptype fake
+          ls -lh eboot.bin
+          echo "Cabecera de eboot.bin (un SELF valido empieza por 4f 15 3d 1d):"
+          head -c 4 eboot.bin | od -An -tx1
+          if [ "$(head -c 4 eboot.bin | od -An -tx1 | tr -d ' ')" != "4f153d1d" ]; then
+            echo "ERROR: eboot.bin no es un SELF valido"
+            exit 1
+          fi
+
+          PKGTOOL=$TOOLCHAIN/bin/linux/PkgTool.Core
+          $PKGTOOL sfo_new sce_sys/param.sfo
+          $PKGTOOL sfo_setentry sce_sys/param.sfo APP_TYPE --type Integer --maxsize 4 --value 1
+          $PKGTOOL sfo_setentry sce_sys/param.sfo APP_VER --type Utf8 --maxsize 8 --value "01.00"
+          $PKGTOOL sfo_setentry sce_sys/param.sfo ATTRIBUTE --type Integer --maxsize 4 --value 0
+          $PKGTOOL sfo_setentry sce_sys/param.sfo CATEGORY --type Utf8 --maxsize 4 --value "gd"
+          $PKGTOOL sfo_setentry sce_sys/param.sfo CONTENT_ID --type Utf8 --maxsize 48 --value "IV0000-UCST00002_00-ULTRACASTTEST000"
+          $PKGTOOL sfo_setentry sce_sys/param.sfo DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0
+          $PKGTOOL sfo_setentry sce_sys/param.sfo SYSTEM_VER --type Integer --maxsize 4 --value 0
+          $PKGTOOL sfo_setentry sce_sys/param.sfo TITLE --type Utf8 --maxsize 128 --value "UltraCast Test"
+          $PKGTOOL sfo_setentry sce_sys/param.sfo TITLE_ID --type Utf8 --maxsize 12 --value "UCST00002"
+          $PKGTOOL sfo_setentry sce_sys/param.sfo VERSION --type Utf8 --maxsize 8 --value "01.00"
+
+          FILES="eboot.bin sce_sys/param.sfo sce_sys/icon0.png sce_sys/pic0.png sce_sys/pic1.png"
+          [ -f sce_sys/about/right.sprx ] && FILES="$FILES sce_sys/about/right.sprx"
+          for prx in sce_module/*.prx; do
+            [ -f "$prx" ] && FILES="$FILES $prx"
+          done
+          $TOOLCHAIN/bin/linux/create-gp4 -out project.gp4 --content-id=IV0000-UCST00002_00-ULTRACASTTEST000 --files "$FILES"
+          $PKGTOOL pkg_build project.gp4 .
+          ls -lh *.pkg
+
+      - name: Subir UltraCastTest.pkg
+        uses: actions/upload-artifact@v4
+        with:
+          name: UltraCastTest-pkg
+          path: |
+            ps4-test/*.pkg
+            ps4-test/eboot.bin
+            ps4-test/project.gp4
