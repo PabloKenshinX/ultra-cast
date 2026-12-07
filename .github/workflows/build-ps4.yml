@@ -94,10 +94,12 @@ jobs:
             [ -f "$prx" ] && FILES="$FILES $prx"
           done
           $TOOLCHAIN/bin/linux/create-gp4 -out build/project.gp4 --content-id=IV0000-UCST00001_00-ULTRACASTPS40000 --files "$FILES"
-          $PKGTOOL pkg_build build/project.gp4 . UltraCastPS4.pkg
+          $PKGTOOL pkg_build build/project.gp4 . .
+          ls -la *.pkg
 
       - name: Subir UltraCastPS4.pkg
         uses: actions/upload-artifact@v4
         with:
           name: UltraCastPS4-pkg
-          path: ps4-receiver/UltraCastPS4.pkg
+          path: ps4-receiver/*.pkg
+          if-no-files-found: error
