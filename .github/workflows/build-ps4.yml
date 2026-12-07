@@ -19,7 +19,6 @@ jobs:
         run: |
           ZIP_PATH=$(find . -name "ps4-receiver.zip" | head -n 1)
           if [ -n "$ZIP_PATH" ]; then
-            echo "Encontrado: $ZIP_PATH"
             mkdir -p ps4-receiver
             unzip -o "$ZIP_PATH" -d ps4-receiver
             if [ -d "ps4-receiver/ps4-receiver" ]; then
@@ -27,12 +26,11 @@ jobs:
               rm -rf ps4-receiver/ps4-receiver
             fi
           fi
-          ls -la ps4-receiver
 
       - name: Instalar OpenOrbis y FFmpeg (PacBrew)
         run: |
           sudo apt-get update
-          sudo apt-get install -y pacman-package-manager clang lld wget curl unzip
+          sudo apt-get install -y pacman-package-manager cmake clang lld wget curl unzip
           wget -q http://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2_amd64.deb
           sudo dpkg -i libssl1.1_1.1.1f-1ubuntu2_amd64.deb || true
           sudo tee -a /etc/pacman.conf > /dev/null << 'EOF'
@@ -42,12 +40,12 @@ jobs:
           EOF
           sudo pacman --noconfirm -Sy
           sudo pacman --noconfirm -S ps4-openorbis ps4-openorbis-portlibs
+          echo "#include <endian.h>" | sudo tee /opt/pacbrew/ps4/openorbis/include/sys/endian.h
 
-      - name: Preparar estructura de PS4 (sce_sys y sce_module)
+      - name: Preparar icono y compilar PKG para PS4
         working-directory: ps4-receiver
         run: |
-          mkdir -p sce_sys sce_module
-          cp -r /opt/pacbrew/ps4/openorbis/bin/data/sce_module/* sce_module/ || true
+          mkdir -p sce_sys build
           python3 -c '
           import zlib, struct
           w, h = 228, 128
@@ -58,27 +56,13 @@ jobs:
           open("sce_sys/icon0.png", "wb").write(png)
           '
           export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
-          PKGTOOL=/opt/pacbrew/ps4/openorbis/bin/linux/PkgTool.Core
-          $PKGTOOL sfo_new sce_sys/param.sfo
-          $PKGTOOL sfo_setentry sce_sys/param.sfo APP_TYPE --type Integer --maxsize 4 --value 1
-          $PKGTOOL sfo_setentry sce_sys/param.sfo APP_VER --type Utf8 --maxsize 8 --value "01.00"
-          $PKGTOOL sfo_setentry sce_sys/param.sfo ATTRIBUTE --type Integer --maxsize 4 --value 0
-          $PKGTOOL sfo_setentry sce_sys/param.sfo CATEGORY --type Utf8 --maxsize 4 --value "gd"
-          $PKGTOOL sfo_setentry sce_sys/param.sfo CONTENT_ID --type Utf8 --maxsize 48 --value "IV0000-UCST00001_00-ULTRACASTPS40000"
-          $PKGTOOL sfo_setentry sce_sys/param.sfo DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0
-          $PKGTOOL sfo_setentry sce_sys/param.sfo SYSTEM_VER --type Integer --maxsize 4 --value 0
-          $PKGTOOL sfo_setentry sce_sys/param.sfo TITLE --type Utf8 --maxsize 128 --value "UltraCast Receiver"
-          $PKGTOOL sfo_setentry sce_sys/param.sfo TITLE_ID --type Utf8 --maxsize 12 --value "UCST00001"
-          $PKGTOOL sfo_setentry sce_sys/param.sfo VERSION --type Utf8 --maxsize 8 --value "01.00"
-
-      - name: Compilar PKG para PS4
-        working-directory: ps4-receiver
-        run: |
-          export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
-          make
+          source /opt/pacbrew/ps4/openorbis/ps4vars.sh
+          cd build
+          openorbis-cmake ..
+          make -j$(nproc)
 
       - name: Subir UltraCastPS4.pkg
         uses: actions/upload-artifact@v4
         with:
           name: UltraCastPS4-pkg
-          path: ps4-receiver/UltraCastPS4.pkg
+          path: ps4-receiver/build/*.pkg
