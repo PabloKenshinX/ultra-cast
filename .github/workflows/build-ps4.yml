@@ -42,10 +42,11 @@ jobs:
           sudo pacman --noconfirm -S ps4-openorbis ps4-openorbis-portlibs
           echo "#include <endian.h>" | sudo tee /opt/pacbrew/ps4/openorbis/include/sys/endian.h
 
-      - name: Preparar icono y compilar PKG para PS4
+      - name: Preparar icono, SFO y compilar PKG para PS4
         working-directory: ps4-receiver
         run: |
-          mkdir -p sce_sys build
+          mkdir -p sce_sys sce_module build
+          cp -r /opt/pacbrew/ps4/openorbis/bin/data/sce_module/* sce_module/ || true
           python3 -c '
           import zlib, struct
           w, h = 228, 128
@@ -55,14 +56,44 @@ jobs:
           png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
           open("sce_sys/icon0.png", "wb").write(png)
           '
+          cat << 'EOF' > CMakeLists.txt
+          cmake_minimum_required(VERSION 3.12)
+          project(UltraCastPS4 CXX)
+          set(CMAKE_CXX_STANDARD 14)
+          set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3")
+          include_directories(src)
+          add_executable(eboot.elf src/main.cpp src/net_receiver.cpp src/fec.cpp)
+          target_link_libraries(eboot.elf -lc -lc++ -lkernel -lSceVideoOut -lSceAudioOut -lSceSysmodule -lSceUserService -lavcodec -lswscale -lavutil -lz -lm)
+          EOF
+
           export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
           source /opt/pacbrew/ps4/openorbis/ps4vars.sh
           cd build
           openorbis-cmake ..
           make -j$(nproc)
+          cd ..
+
+          TOOLCHAIN=/opt/pacbrew/ps4/openorbis
+          $TOOLCHAIN/bin/linux/create-fself -in=build/eboot.elf --out=eboot.bin --eboot=eboot.bin --paid 0x3800000000000011
+
+          PKGTOOL=$TOOLCHAIN/bin/linux/PkgTool.Core
+          $PKGTOOL sfo_new sce_sys/param.sfo
+          $PKGTOOL sfo_setentry sce_sys/param.sfo APP_TYPE --type Integer --maxsize 4 --value 1
+          $PKGTOOL sfo_setentry sce_sys/param.sfo APP_VER --type Utf8 --maxsize 8 --value "01.00"
+          $PKGTOOL sfo_setentry sce_sys/param.sfo ATTRIBUTE --type Integer --maxsize 4 --value 0
+          $PKGTOOL sfo_setentry sce_sys/param.sfo CATEGORY --type Utf8 --maxsize 4 --value "gd"
+          $PKGTOOL sfo_setentry sce_sys/param.sfo CONTENT_ID --type Utf8 --maxsize 48 --value "IV0000-UCST00001_00-ULTRACASTPS40000"
+          $PKGTOOL sfo_setentry sce_sys/param.sfo DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0
+          $PKGTOOL sfo_setentry sce_sys/param.sfo SYSTEM_VER --type Integer --maxsize 4 --value 0
+          $PKGTOOL sfo_setentry sce_sys/param.sfo TITLE --type Utf8 --maxsize 128 --value "UltraCast Receiver"
+          $PKGTOOL sfo_setentry sce_sys/param.sfo TITLE_ID --type Utf8 --maxsize 12 --value "UCST00001"
+          $PKGTOOL sfo_setentry sce_sys/param.sfo VERSION --type Utf8 --maxsize 8 --value "01.00"
+
+          $TOOLCHAIN/bin/linux/create-gp4 -out build/project.gp4 --content-id=IV0000-UCST00001_00-ULTRACASTPS40000 --files "eboot.bin sce_sys/param.sfo sce_sys/icon0.png sce_module/libc.prx sce_module/libSceFios2.prx"
+          $PKGTOOL pkg_build build/project.gp4 . UltraCastPS4.pkg
 
       - name: Subir UltraCastPS4.pkg
         uses: actions/upload-artifact@v4
         with:
           name: UltraCastPS4-pkg
-          path: ps4-receiver/build/*.pkg
+          path: ps4-receiver/UltraCastPS4.pkg
