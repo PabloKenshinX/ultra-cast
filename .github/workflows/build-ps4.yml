@@ -46,7 +46,15 @@ jobs:
         working-directory: ps4-receiver
         run: |
           mkdir -p sce_sys sce_module build
-          find /opt/pacbrew/ps4/openorbis -name "*.prx" -exec cp {} sce_module/ \; || true
+          # Copiar librerias PRX obligatorias de OpenOrbis desde PacBrew o GitHub oficial
+          find /opt/pacbrew -name "*.prx" -exec cp {} sce_module/ \; || true
+          if [ ! -f "sce_module/libc.prx" ] || [ ! -f "sce_module/libSceFios2.prx" ]; then
+            echo "Descargando sce_module oficiales de OpenOrbis..."
+            wget -q https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.3/OpenOrbis-PS4-Toolchain-v0.5.3.tar.gz -O oo.tar.gz
+            tar -xzf oo.tar.gz
+            find . -name "libc.prx" -exec cp {} sce_module/ \;
+            find . -name "libSceFios2.prx" -exec cp {} sce_module/ \;
+          fi
           ls -la sce_module/
 
           python3 - << 'PYEOF'
