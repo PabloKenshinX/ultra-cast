@@ -89,17 +89,12 @@ jobs:
           $PKGTOOL sfo_setentry sce_sys/param.sfo TITLE_ID --type Utf8 --maxsize 12 --value "UCST00001"
           $PKGTOOL sfo_setentry sce_sys/param.sfo VERSION --type Utf8 --maxsize 8 --value "01.00"
 
-          FILES="eboot.bin sce_sys/param.sfo sce_sys/icon0.png"
-          for prx in sce_module/*.prx; do
-            [ -f "$prx" ] && FILES="$FILES $prx"
-          done
-          $TOOLCHAIN/bin/linux/create-gp4 -out build/project.gp4 --content-id=IV0000-UCST00001_00-ULTRACASTPS40000 --files "$FILES"
-          $PKGTOOL pkg_build build/project.gp4 . .
-          ls -la *.pkg
+          $TOOLCHAIN/bin/linux/create-gp4 -out build/project.gp4 --content-id=IV0000-UCST00001_00-ULTRACASTPS40000 --files "eboot.bin sce_sys/param.sfo sce_sys/icon0.png sce_module/libc.prx sce_module/libSceFios2.prx"
+          $PKGTOOL pkg_build build/project.gp4 .
+          ls -lh *.pkg
 
       - name: Subir UltraCastPS4.pkg
         uses: actions/upload-artifact@v4
         with:
           name: UltraCastPS4-pkg
           path: ps4-receiver/*.pkg
-          if-no-files-found: error
