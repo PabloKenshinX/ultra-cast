@@ -46,7 +46,11 @@ jobs:
         working-directory: ps4-receiver
         run: |
           mkdir -p sce_sys sce_module build
-          sudo find /opt/pacbrew -name "*.so*" -delete || true
+          # Solo se borran las versiones dinamicas de FFmpeg/zlib para forzar el enlazado estatico.
+          # NO borrar el resto de .so: libkernel.so, libSceVideoOut.so, etc. son los stubs del SDK.
+          sudo find /opt/pacbrew \( -name "libav*.so*" -o -name "libsw*.so*" -o -name "libpostproc*.so*" -o -name "libz.so*" \) -delete || true
+          echo "=== Stubs del SDK disponibles ==="
+          ls /opt/pacbrew/ps4/openorbis/lib | grep -E "kernel|SceVideoOut|SceAudioOut|SceSysmodule|SceUserService" || true
 
           # Descarga del toolchain (solo para sacar los .prx). Si la release da error (wget exit 8), se clona el repo
           mkdir -p oo_src
