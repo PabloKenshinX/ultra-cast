@@ -145,6 +145,7 @@ jobs:
           fi
 
           export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
+          export OO_PS4_TOOLCHAIN=$TOOLCHAIN
           $TOOLCHAIN/bin/linux/create-fself -in=build/eboot.elf --out=build/eboot.oelf --eboot=eboot.bin --paid 0x3800000000000011 --ptype fake
           ls -lh eboot.bin
           echo "Cabecera de eboot.bin (un SELF valido empieza por 4f 15 3d 1d):"
