@@ -46,7 +46,7 @@ jobs:
         working-directory: ps4-receiver
         run: |
           mkdir -p sce_sys sce_module build
-          cp -r /opt/pacbrew/ps4/openorbis/bin/data/sce_module/* sce_module/ || true
+          find /opt/pacbrew/ps4/openorbis -name "*.prx" -exec cp {} sce_module/ \; || true
           python3 -c '
           import zlib, struct
           w, h = 228, 128
@@ -63,7 +63,7 @@ jobs:
           set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3")
           include_directories(src)
           add_executable(eboot.elf src/main.cpp src/net_receiver.cpp src/fec.cpp)
-          target_link_libraries(eboot.elf -lc -lc++ -lkernel -lSceVideoOut -lSceAudioOut -lSceSysmodule -lSceUserService -lavcodec -lswscale -lavutil -lz -lm)
+          target_link_libraries(eboot.elf -lc -lc++ -lkernel -lSceVideoOut -lSceAudioOut -lSceSysmodule -lSceUserService -lavcodec -lswscale -lswresample -lavutil -lz -lm)
           EOF
 
           export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
@@ -89,7 +89,11 @@ jobs:
           $PKGTOOL sfo_setentry sce_sys/param.sfo TITLE_ID --type Utf8 --maxsize 12 --value "UCST00001"
           $PKGTOOL sfo_setentry sce_sys/param.sfo VERSION --type Utf8 --maxsize 8 --value "01.00"
 
-          $TOOLCHAIN/bin/linux/create-gp4 -out build/project.gp4 --content-id=IV0000-UCST00001_00-ULTRACASTPS40000 --files "eboot.bin sce_sys/param.sfo sce_sys/icon0.png sce_module/libc.prx sce_module/libSceFios2.prx"
+          FILES="eboot.bin sce_sys/param.sfo sce_sys/icon0.png"
+          for prx in sce_module/*.prx; do
+            [ -f "$prx" ] && FILES="$FILES $prx"
+          done
+          $TOOLCHAIN/bin/linux/create-gp4 -out build/project.gp4 --content-id=IV0000-UCST00001_00-ULTRACASTPS40000 --files "$FILES"
           $PKGTOOL pkg_build build/project.gp4 . UltraCastPS4.pkg
 
       - name: Subir UltraCastPS4.pkg
