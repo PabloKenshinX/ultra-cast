@@ -403,7 +403,7 @@ jobs:
             ld.lld-18 -m elf_x86_64 -pie --script "$TC/link.x" --eh-frame-hdr --error-limit=0 -L"$TC/lib" \
               $OBJS -o build/eboot.elf \
               --start-group "$FF/lib/libavcodec.a" "$FF/lib/libswscale.a" "$FF/lib/libavutil.a" --end-group \
-              -lSceVideoOut -lSceAudioOut -lSceSysmodule -lSceUserService -lSceNet \
+              -lSceVideoOut -lSceAudioOut -lSceSysmodule -lSceUserService -lSceSystemService -lScePad -lSceNet \
               -lc++ -lc -lkernel "$TC/lib/crt1.o"
           fi
           echo "=== Cabeceras de programa de eboot.elf ==="
