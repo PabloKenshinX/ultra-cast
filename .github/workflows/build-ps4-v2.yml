@@ -1,0 +1,487 @@
+name: Build UltraCast PS4 PKG v2 (receta PBOX)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ps4-v2:
+    runs-on: ubuntu-24.04
+    env:
+      OO_PS4_TOOLCHAIN: ${{ github.workspace }}/ps4-toolchain
+      MINIMAL: "false"
+    steps:
+      - name: Checkout repositorio
+        uses: actions/checkout@v4
+
+      - name: Localizar y descomprimir ps4-receiver
+        run: |
+          ZIP_PATH=$(find . -name "ps4-receiver.zip" | head -n 1)
+          if [ -n "$ZIP_PATH" ]; then
+            mkdir -p ps4-receiver
+            unzip -o "$ZIP_PATH" -d ps4-receiver
+            if [ -d "ps4-receiver/ps4-receiver" ]; then
+              cp -r ps4-receiver/ps4-receiver/* ps4-receiver/
+              rm -rf ps4-receiver/ps4-receiver
+            fi
+          fi
+
+      - name: Instalar herramientas (clang 18, lld, nasm)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-18 llvm-18 lld-18 nasm wget curl unzip python3-pil
+          # PkgTool.Core necesita libssl 1.1
+          wget -q http://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2_amd64.deb
+          sudo dpkg -i libssl1.1_1.1.1f-1ubuntu2_amd64.deb || true
+          which clang-18 ld.lld-18 llvm-ar-18 nasm
+
+      - name: Cache del toolchain OpenOrbis
+        id: tc-cache
+        uses: actions/cache@v4
+        with:
+          path: ps4-toolchain
+          key: openorbis-llvm18-ultracast-v1
+
+      - name: Descargar toolchain oficial de OpenOrbis (LLVM 18)
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$OO_PS4_TOOLCHAIN"
+          URL="https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest/download/toolchain-llvm-18.tar.gz"
+          echo "Descargando $URL"
+          curl -sSL --fail -o toolchain.tar.gz "$URL"
+          tar -xzf toolchain.tar.gz -C "$OO_PS4_TOOLCHAIN" --strip-components=2
+          rm -f toolchain.tar.gz
+          test -f "$OO_PS4_TOOLCHAIN/link.x" && test -f "$OO_PS4_TOOLCHAIN/lib/crt1.o" || { echo "ERROR: el toolchain no trae link.x / lib/crt1.o"; ls -R "$OO_PS4_TOOLCHAIN" | head -50; exit 1; }
+          chmod +x "$OO_PS4_TOOLCHAIN"/bin/linux/* 2>/dev/null || true
+
+          # Parches de ABI de las cabeceras de OpenOrbis (mismos que usa PBOX):
+          # los atributos de pthread estan definidos con 32 bits cuando en realidad son punteros de 64 bits
+          H="$OO_PS4_TOOLCHAIN/include/bits/alltypes.h"
+          if [ -f "$H" ]; then
+            sed -i 's/typedef struct { unsigned __attr; } pthread_mutexattr_t;/typedef struct { void *__attr; } pthread_mutexattr_t;/' "$H"
+            sed -i 's/typedef struct { unsigned __attr; } pthread_condattr_t;/typedef struct { void *__attr; } pthread_condattr_t;/' "$H"
+            sed -i 's/typedef struct { unsigned __attr; } pthread_barrierattr_t;/typedef struct { void *__attr; } pthread_barrierattr_t;/' "$H"
+            sed -i 's/typedef struct { unsigned __attr\[2\]; } pthread_rwlockattr_t;/typedef struct { void *__attr; } pthread_rwlockattr_t;/' "$H"
+          fi
+          # prototipos sin parametros en las cabeceras
+          if [ -f "$OO_PS4_TOOLCHAIN/include/orbis/VideoOut.h" ]; then
+            sed -i 's/void sceVideoOutWaitVblank();/int32_t sceVideoOutWaitVblank(int32_t handle);/' "$OO_PS4_TOOLCHAIN/include/orbis/VideoOut.h"
+          fi
+          if [ -f "$OO_PS4_TOOLCHAIN/include/orbis/libkernel.h" ]; then
+            sed -i 's/void scePthreadSetaffinity();/int32_t scePthreadSetaffinity(OrbisPthread, uint64_t);/' "$OO_PS4_TOOLCHAIN/include/orbis/libkernel.h"
+          fi
+          echo "=== Contenido del toolchain ==="
+          ls "$OO_PS4_TOOLCHAIN"
+          ls -l "$OO_PS4_TOOLCHAIN/samples/hello_world/sce_module" "$OO_PS4_TOOLCHAIN/samples/hello_world/sce_sys/about" 2>&1 || true
+
+      - name: Cache de FFmpeg para PS4
+        id: ff-cache
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg-ps4
+          key: ffmpeg-n7.1.2-ps4-h264-v1
+
+      - name: Compilar FFmpeg n7.1.2 para PS4 (solo H.264 + swscale)
+        if: steps.ff-cache.outputs.cache-hit != 'true' && env.MINIMAL != 'true'
+        run: |
+          set -euo pipefail
+          export PATH=/usr/lib/llvm-18/bin:$PATH
+          TC="$OO_PS4_TOOLCHAIN"
+          WS="$GITHUB_WORKSPACE"
+          git clone --depth 1 --branch n7.1.2 https://github.com/FFmpeg/FFmpeg.git "$WS/ffmpeg-src"
+          mkdir -p "$WS/ffmpeg-compat/sys" "$WS/ffmpeg-build"
+          # este toolchain no trae sys/sysctl.h
+          printf '#pragma once\n' > "$WS/ffmpeg-compat/sys/sysctl.h"
+
+          # "linker" para las pruebas de configure de FFmpeg: enlaza contra los stubs de OpenOrbis
+          cat > "$WS/ffmpeg-configure-ld.sh" << 'LDEOF'
+          #!/bin/sh
+          : "${OO_PS4_TOOLCHAIN:?}"
+          out=a.out
+          objs=""
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              -o) out="$2"; shift ;;
+              -o*) out="${1#-o}" ;;
+              -isysroot|-isystem|-target) shift ;;
+              -*) ;;
+              *.o|*.a) objs="$objs $1" ;;
+            esac
+            shift
+          done
+          exec ld.lld-18 -m elf_x86_64 -pie --script "$OO_PS4_TOOLCHAIN/link.x" -o "$out" $objs -L"$OO_PS4_TOOLCHAIN/lib" -lc -lkernel "$OO_PS4_TOOLCHAIN/lib/crt1.o"
+          LDEOF
+          chmod +x "$WS/ffmpeg-configure-ld.sh"
+
+          cd "$WS/ffmpeg-build"
+          FLAGS="-target x86_64-pc-freebsd12-elf -fPIC -msse4.2 -mpopcnt -mtune=btver2 -D_GNU_SOURCE -D__ORBIS__ -D__PS4__ -isystem $WS/ffmpeg-compat -isystem $TC/include"
+          if ! "$WS/ffmpeg-src/configure" \
+              --prefix="$WS/ffmpeg-ps4" --enable-static --disable-shared --enable-pic \
+              --disable-programs --disable-doc --disable-network --disable-autodetect \
+              --disable-everything --disable-avdevice --disable-avformat --disable-avfilter --disable-swresample \
+              --enable-decoder=h264 --enable-parser=h264 --disable-debug \
+              --x86asmexe=nasm \
+              --enable-cross-compile --target-os=freebsd --arch=x86_64 \
+              --cc=clang-18 --ar=llvm-ar-18 --ranlib=llvm-ranlib-18 --nm=llvm-nm-18 \
+              --ld="$WS/ffmpeg-configure-ld.sh" \
+              --extra-cflags="$FLAGS" --extra-ldflags="" \
+              --disable-pthreads --enable-pthreads; then
+            echo "--- configure de FFmpeg fallo; ultimas lineas de config.log ---"
+            tail -n 160 ffbuild/config.log || true
+            exit 1
+          fi
+          make -j"$(nproc)" > make.log 2>&1 || { tail -n 80 make.log; exit 1; }
+          make install > /dev/null
+          ls -lh "$WS/ffmpeg-ps4/lib" "$WS/ffmpeg-ps4/include"
+
+      - name: Compilar y empaquetar PKG
+        working-directory: ps4-receiver
+        run: |
+          set -euo pipefail
+          export PATH=/usr/lib/llvm-18/bin:$PATH
+          TC="$OO_PS4_TOOLCHAIN"
+          export OO_PS4_TOOLCHAIN="$TC"
+          TOOLS="$TC/bin/linux"
+          FF="$GITHUB_WORKSPACE/ffmpeg-ps4"
+          export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
+          mkdir -p build sce_sys src
+
+          if [ "$MINIMAL" = "true" ]; then
+            echo "### MODO MINIMO: eboot de prueba ###"
+            TITLE="UltraCast Test v2"; TITLE_ID="UCST00006"; CONTENT_ID="IV0000-UCST00006_00-ULTRACASTTEST006"
+            mkdir -p src_min
+            cat > src_min/main.cpp << 'CEOF'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <pthread.h>
+          #include <unistd.h>
+          #include <sys/socket.h>
+          #include <netinet/in.h>
+          #include <vector>
+          #include <orbis/libkernel.h>
+
+          // Escribe una marca en /data/uc_step.txt usando solo libkernel (sin libc)
+          static void mark(const char* msg) {
+              int fd = sceKernelOpen("/data/uc_step.txt", 0x0001 | 0x0200 | 0x0008, 0777);
+              if (fd >= 0) {
+                  sceKernelWrite(fd, msg, strlen(msg));
+                  sceKernelClose(fd);
+              }
+              sceKernelDebugOutText(0, msg);
+          }
+
+          static void* worker(void*) {
+              mark("5 hilo ejecutandose\n");
+              return nullptr;
+          }
+
+          int main() {
+              int t0 = sceKernelOpen("/data/uc_step.txt", 0x0001 | 0x0200 | 0x0400, 0777);
+              if (t0 >= 0) sceKernelClose(t0);
+              mark("1 main alcanzado (solo libkernel)\n");
+
+              mark("1b antes de malloc\n");
+              void* p0 = malloc(64);
+              mark(p0 ? "1c malloc ok\n" : "1c malloc NULL\n");
+              free(p0);
+              mark("1d free ok\n");
+
+              mark("2 antes de fopen\n");
+              FILE* f = fopen("/data/uc_stdio.txt", "w");
+              mark(f ? "2a fopen ok\n" : "2a fopen FALLO\n");
+              char buf[64];
+              snprintf(buf, sizeof(buf), "num=%d str=%s", 42, "x");
+              mark("2b snprintf ok\n");
+              if (f) {
+                  fputs("linea\n", f);
+                  mark("2c fputs ok\n");
+                  fprintf(f, "ok %d\n", 1);
+                  mark("2d fprintf ok\n");
+                  fflush(f);
+                  mark("2e fflush ok\n");
+                  fclose(f);
+                  mark("2f fclose ok\n");
+              }
+              mark("2 stdio completo\n");
+
+              void* p = malloc(1 << 20);
+              if (p) { memset(p, 0xAB, 1 << 20); free(p); }
+              mark("3 malloc ok\n");
+
+              std::vector<int> v(1000, 7);
+              volatile int x = v[999];
+              (void)x;
+              mark("4 libc++ vector ok\n");
+
+              pthread_t t;
+              if (pthread_create(&t, nullptr, worker, nullptr) == 0) pthread_join(t, nullptr);
+              mark("6 pthread join ok\n");
+
+              int s = socket(AF_INET, SOCK_DGRAM, 0);
+              mark(s >= 0 ? "7 socket ok\n" : "7 socket FALLO\n");
+              if (s >= 0) close(s);
+
+              mark("8 fin de pruebas, esperando\n");
+              for (;;) sceKernelUsleep(1000000);
+              return 0;
+          }
+          CEOF
+            SRCS="src_min/main.cpp"
+          else
+            TITLE="UltraCast Receiver"; TITLE_ID="UCST00005"; CONTENT_ID="IV0000-UCST00005_00-ULTRACASTPS40005"
+            SRCS="src/main.cpp src/net_receiver.cpp src/fec.cpp"
+          fi
+          echo "Titulo: $TITLE | $TITLE_ID | $CONTENT_ID"
+
+          # --- icono y fondos ---
+          python3 - << 'PYEOF'
+          from PIL import Image, ImageDraw, ImageFont
+
+          def make_art(w, h, out_path, is_pic=False):
+              img = Image.new("RGB", (w, h), (12, 18, 34))
+              draw = ImageDraw.Draw(img)
+              for y in range(h):
+                  r = int(12 + (y / h) * 18)
+                  g = int(18 + (y / h) * 32)
+                  b = int(34 + (y / h) * 66)
+                  draw.line([(0, y), (w, y)], fill=(r, g, b))
+              cx, cy = w // 2, h // 2 - (30 if is_pic else 15)
+              rad = 110 if is_pic else 70
+              draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), outline=(0, 210, 255), width=8 if is_pic else 5)
+              draw.polygon([(cx - rad//3, cy - rad//2), (cx - rad//3, cy + rad//2), (cx + rad//2, cy)], fill=(0, 230, 255))
+              font_lg = ImageFont.load_default()
+              title = "ULTRACAST PS4"
+              sub = "1080p / 1440p 60FPS LOW-LATENCY RECEIVER" if is_pic else "RECEIVER"
+              draw.text((cx - len(title)*3, cy + rad + 20), title, fill=(255, 255, 255), font=font_lg)
+              draw.text((cx - len(sub)*3, cy + rad + 42), sub, fill=(140, 220, 255), font=font_lg)
+              img.save(out_path, "PNG")
+
+          make_art(512, 512, "sce_sys/icon0.png", is_pic=False)
+          make_art(1920, 1080, "sce_sys/pic0.png", is_pic=True)
+          make_art(1920, 1080, "sce_sys/pic1.png", is_pic=True)
+          PYEOF
+
+          # --- ayudas de compatibilidad ---
+          cat > src/uc_compat.h << 'HEOF'
+          #pragma once
+          #include <stddef.h>
+          #include <time.h>
+          #include <sys/time.h>
+          #ifndef CLOCK_MONOTONIC
+          #define CLOCK_MONOTONIC 4
+          #endif
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          int clock_gettime(int clock_id, struct timespec* tp);
+          int nanosleep(const struct timespec* req, struct timespec* rem);
+          int posix_memalign(void** memptr, size_t alignment, size_t size);
+          #ifdef __cplusplus
+          }
+          #endif
+          HEOF
+          cat > src/uc_pthread_abi.c << 'CEOF'
+          // Capa de compatibilidad pthread para OpenOrbis.
+          // Las cabeceras del SDK traen tamanos de objeto de musl, pero las funciones que se ejecutan son las nativas
+          // de libkernel, que usan otros tamanos (pthread_once escribe 16 bytes aunque pthread_once_t mide 4; los atributos
+          // de mutex son punteros). Aqui los objetos nativos viven en tablas propias, indexadas por la direccion del
+          // objeto del llamador, y la memoria del llamador no se toca.
+          #include <errno.h>
+          #include <pthread.h>
+          #include <stddef.h>
+          #include <stdint.h>
+
+          extern int32_t scePthreadMutexattrInit(void** attr);
+          extern int32_t scePthreadMutexattrDestroy(void** attr);
+          extern int32_t scePthreadMutexattrSettype(void** attr, int type);
+          extern int32_t scePthreadMutexInit(void* mutex, const void* attr, const char* name);
+          extern int32_t scePthreadGetthreadid(void);
+
+          typedef struct { uint32_t state; void* mutex; } NativeOnce;   /* 16 bytes en el ABI nativo */
+          extern int32_t scePthreadOnce(NativeOnce* once, void (*init)(void));
+
+          /* libc++abi pregunta por gettid con syscall(20); musl responde ENOSYS */
+          long syscall(long number, ...) {
+              if (number == 20) return (long)scePthreadGetthreadid();
+              errno = ENOSYS;
+              return -1;
+          }
+
+          #define ONCE_SLOTS 512
+          #define ATTR_SLOTS 64
+
+          typedef struct { const void* key; NativeOnce once; } OnceSlot;
+          typedef struct { const void* key; void* attr; } AttrSlot;
+          static OnceSlot g_once[ONCE_SLOTS];
+          static AttrSlot g_attrs[ATTR_SLOTS];
+          static volatile int g_lock;
+
+          static void lock_tables(void) { while (__atomic_exchange_n(&g_lock, 1, __ATOMIC_ACQUIRE)) { } }
+          static void unlock_tables(void) { __atomic_store_n(&g_lock, 0, __ATOMIC_RELEASE); }
+          /* los codigos nativos de Sony traen el errno en los 16 bits bajos */
+          static int to_errno(int32_t e) { return e < 0 ? (int)((uint32_t)e & 0xffffu) : e; }
+
+          static AttrSlot* find_attr(const void* key) {
+              for (int i = 0; i < ATTR_SLOTS; ++i) if (g_attrs[i].key == key) return &g_attrs[i];
+              return NULL;
+          }
+
+          int pthread_mutexattr_init(pthread_mutexattr_t* key) {
+              if (!key) return EINVAL;
+              lock_tables();
+              AttrSlot* s = find_attr(key);
+              if (s) { scePthreadMutexattrDestroy(&s->attr); s->key = NULL; s->attr = NULL; }
+              for (int i = 0; i < ATTR_SLOTS && !s; ++i) if (!g_attrs[i].key) s = &g_attrs[i];
+              if (!s) { unlock_tables(); return ENOMEM; }
+              int rc = to_errno(scePthreadMutexattrInit(&s->attr));
+              if (!rc) s->key = key;
+              unlock_tables();
+              return rc;
+          }
+
+          int pthread_mutexattr_settype(pthread_mutexattr_t* key, int type) {
+              if (type != PTHREAD_MUTEX_ERRORCHECK && type != PTHREAD_MUTEX_RECURSIVE && type != PTHREAD_MUTEX_NORMAL)
+                  return EINVAL;
+              lock_tables();
+              AttrSlot* s = find_attr(key);
+              int rc = s ? to_errno(scePthreadMutexattrSettype(&s->attr, type)) : EINVAL;
+              unlock_tables();
+              return rc;
+          }
+
+          int pthread_mutexattr_destroy(pthread_mutexattr_t* key) {
+              lock_tables();
+              AttrSlot* s = find_attr(key);
+              int rc = s ? to_errno(scePthreadMutexattrDestroy(&s->attr)) : EINVAL;
+              if (s && !rc) { s->key = NULL; s->attr = NULL; }
+              unlock_tables();
+              return rc;
+          }
+
+          int pthread_mutex_init(pthread_mutex_t* mutex, const pthread_mutexattr_t* key) {
+              if (!mutex) return EINVAL;
+              lock_tables();
+              AttrSlot* s = key ? find_attr(key) : NULL;
+              int rc = (key && !s) ? EINVAL : to_errno(scePthreadMutexInit(mutex, s ? &s->attr : NULL, "uc"));
+              unlock_tables();
+              return rc;
+          }
+
+          int pthread_once(pthread_once_t* key, void (*init)(void)) {
+              if (!key || !init) return EINVAL;
+              lock_tables();
+              OnceSlot* s = NULL;
+              for (int i = 0; i < ONCE_SLOTS && !s; ++i) if (g_once[i].key == key) s = &g_once[i];
+              for (int i = 0; i < ONCE_SLOTS && !s; ++i) if (!g_once[i].key) { s = &g_once[i]; s->key = key; }
+              unlock_tables();
+              if (!s) return ENOMEM;
+              /* fuera del bloqueo: init puede usar otro objeto once; la llamada nativa se encarga de esperar y ejecutar una vez */
+              return to_errno(scePthreadOnce(&s->once, init));
+          }
+          CEOF
+
+          # --- compilar ---
+          COMMON="--target=x86_64-pc-freebsd12-elf --sysroot=$TC -fPIC -ffunction-sections -fdata-sections -funwind-tables -fexceptions -msse4.2 -mpopcnt -mtune=btver2 -D_GNU_SOURCE -D__ORBIS__ -D__PS4__ -O2 -include src/uc_compat.h"
+          CXXFLAGS="$COMMON -std=c++14 -fcxx-exceptions -isystem $TC/include/c++/v1 -isystem $TC/include -isystem $FF/include -Isrc"
+          CFLAGS="$COMMON -isystem $TC/include -Isrc"
+          OBJS=""
+          for f in $SRCS; do
+            o="build/$(basename "${f%.*}").o"
+            clang++-18 $CXXFLAGS -c "$f" -o "$o"
+            OBJS="$OBJS $o"
+          done
+          clang-18 $CFLAGS -c src/uc_pthread_abi.c -o build/uc_pthread_abi.o
+          OBJS="$OBJS build/uc_pthread_abi.o"
+
+          # --- enlazar (misma forma que PBOX: libc++, libc, libkernel y crt1.o al final) ---
+          if [ "$MINIMAL" = "true" ]; then
+            ld.lld-18 -m elf_x86_64 -pie --script "$TC/link.x" --eh-frame-hdr --error-limit=0 -L"$TC/lib" \
+              $OBJS -o build/eboot.elf -lc++ -lc -lkernel "$TC/lib/crt1.o"
+          else
+            ld.lld-18 -m elf_x86_64 -pie --script "$TC/link.x" --eh-frame-hdr --error-limit=0 -L"$TC/lib" \
+              $OBJS -o build/eboot.elf \
+              --start-group "$FF/lib/libavcodec.a" "$FF/lib/libswscale.a" "$FF/lib/libavutil.a" --end-group \
+              -lSceVideoOut -lSceAudioOut -lSceSysmodule -lSceUserService -lSceNet \
+              -lc++ -lc -lkernel "$TC/lib/crt1.o"
+          fi
+          echo "=== Cabeceras de programa de eboot.elf ==="
+          llvm-readelf -l build/eboot.elf | grep -E "INTERP|LOAD|TLS|DYNAMIC" || true
+          echo "=== NEEDED ==="
+          llvm-readelf -d build/eboot.elf | grep NEEDED || true
+
+          # --- preparar carpeta del pkg (como package.sh de PBOX) ---
+          STAGE="$PWD/stage"
+          rm -rf "$STAGE"; mkdir -p "$STAGE/sce_sys/about" "$STAGE/sce_module"
+          $TOOLS/create-fself -in=build/eboot.elf -out="$STAGE/temp.oelf" --eboot "$STAGE/eboot.bin" --paid 0x3800000000000011
+          rm -f "$STAGE/temp.oelf"
+          ls -lh "$STAGE/eboot.bin"
+          test "$(head -c 4 "$STAGE/eboot.bin" | od -An -tx1 | tr -d ' ')" = "4f153d1d" || { echo "ERROR: eboot.bin no es un SELF valido"; exit 1; }
+
+          cp sce_sys/icon0.png "$STAGE/sce_sys/icon0.png"
+          [ -f sce_sys/pic1.png ] && cp sce_sys/pic1.png "$STAGE/sce_sys/pic1.png" || true
+          RS="$TC/samples/hello_world/sce_sys/about/right.sprx"
+          [ -f "$RS" ] && cp "$RS" "$STAGE/sce_sys/about/right.sprx" || echo "AVISO: falta right.sprx del toolchain"
+          for m in libc.prx libSceFios2.prx; do
+            if [ -f "$TC/samples/hello_world/sce_module/$m" ]; then cp "$TC/samples/hello_world/sce_module/$m" "$STAGE/sce_module/$m"; else echo "AVISO: falta $m"; fi
+          done
+          ls -l "$STAGE/sce_module" "$STAGE/sce_sys" "$STAGE/sce_sys/about"
+
+          SFO="$STAGE/sce_sys/param.sfo"
+          $TOOLS/PkgTool.Core sfo_new "$SFO"
+          $TOOLS/PkgTool.Core sfo_setentry "$SFO" APP_TYPE --type Integer --maxsize 4 --value 1
+          $TOOLS/PkgTool.Core sfo_setentry "$SFO" APP_VER --type Utf8 --maxsize 8 --value "01.00"
+          $TOOLS/PkgTool.Core sfo_setentry "$SFO" ATTRIBUTE --type Integer --maxsize 4 --value 0
+          $TOOLS/PkgTool.Core sfo_setentry "$SFO" CATEGORY --type Utf8 --maxsize 4 --value 'gd'
+          $TOOLS/PkgTool.Core sfo_setentry "$SFO" CONTENT_ID --type Utf8 --maxsize 48 --value "$CONTENT_ID"
+          $TOOLS/PkgTool.Core sfo_setentry "$SFO" DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0
+          $TOOLS/PkgTool.Core sfo_setentry "$SFO" SYSTEM_VER --type Integer --maxsize 4 --value 0
+          $TOOLS/PkgTool.Core sfo_setentry "$SFO" TITLE --type Utf8 --maxsize 128 --value "$TITLE"
+          $TOOLS/PkgTool.Core sfo_setentry "$SFO" TITLE_ID --type Utf8 --maxsize 12 --value "$TITLE_ID"
+          $TOOLS/PkgTool.Core sfo_setentry "$SFO" VERSION --type Utf8 --maxsize 8 --value "01.00"
+
+          cat > gp4_rootdir.py << 'GEOF'
+          import os, re, sys
+          gp4, stage = sys.argv[1], sys.argv[2]
+          def tree(path, depth):
+              out = []
+              for name in sorted(os.listdir(path)):
+                  full = os.path.join(path, name)
+                  if not os.path.isdir(full):
+                      continue
+                  pad = "\t" * depth
+                  sub = tree(full, depth + 1)
+                  if sub:
+                      out.append(f'{pad}<dir targ_name="{name}">'); out += sub; out.append(f'{pad}</dir>')
+                  else:
+                      out.append(f'{pad}<dir targ_name="{name}" />')
+              return out
+          block = "\t<rootdir>\n" + "\n".join(tree(stage, 2)) + "\n\t</rootdir>"
+          text = open(gp4).read()
+          new, n = re.subn(r"[ \t]*<rootdir>.*?</rootdir>", lambda m: block, text, flags=re.S)
+          if n != 1:
+              print("AVISO: no se encontro el bloque <rootdir> en", gp4)
+          else:
+              open(gp4, "w").write(new)
+              print("rootdir regenerado con", block.count("<dir"), "directorios")
+          GEOF
+
+          OUT="$PWD/pkg-out"
+          rm -rf "$OUT"; mkdir -p "$OUT"
+          ( cd "$STAGE" && \
+            FILES="$(find . -type f ! -name '*.gp4' ! -name '*.pkg' ! -name '*.oelf' ! -name '*.elf' | sed 's#^\./##' | tr '\n' ' ')" && \
+            echo "Archivos del pkg: $FILES" && \
+            $TOOLS/create-gp4 -out pkg.gp4 --content-id="$CONTENT_ID" --files "$FILES" && \
+            python3 ../gp4_rootdir.py pkg.gp4 . && \
+            $TOOLS/PkgTool.Core pkg_build pkg.gp4 "$OUT" )
+          ls -lh "$OUT"
+          cp "$STAGE/eboot.bin" "$OUT/eboot.bin"
+          cp "$STAGE/pkg.gp4" "$OUT/pkg.gp4"
+
+      - name: Subir pkg
+        uses: actions/upload-artifact@v4
+        with:
+          name: UltraCastPS4-v2-pkg
+          path: ps4-receiver/pkg-out/*
+          if-no-files-found: error
